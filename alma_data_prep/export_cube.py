@@ -118,6 +118,9 @@ class ExportConfig:
     width_kms: str = ""
 
 
+ELLIPSE = 4 / 2.3548  # semi-axes of the line masks, in beam FWHM
+
+
 class ExportCube:
     """Produce and analyze a spectral cube FITS from one or more MS using CASA tclean."""
 
@@ -156,10 +159,12 @@ class ExportCube:
         bpa_deg  = header.get("BPA") or 0.0
         if bmaj_deg is None or bmin_deg is None:
             try:
-                bmaj_deg = hdul[1].data['BMAJ'].mean() / 3600
-                bmin_deg = hdul[1].data['BMIN'].mean() / 3600
-                bpa_deg  = float(hdul[1].data['BPA'].mean()) \
-                           if 'BPA' in hdul[1].data.names else 0.0
+                beams = hdul[1].data
+                beams = beams[beams['BMAJ'] > 0]
+                bmaj_deg = np.median(beams['BMAJ']) / 3600
+                bmin_deg = np.median(beams['BMIN']) / 3600
+                bpa_deg  = float(np.median(beams['BPA'])) \
+                           if 'BPA' in beams.names else 0.0
             except Exception:
                 raise ValueError("[ExportCube] Header missing BMAJ/BMIN.")
         return bmaj_deg, bmin_deg, bpa_deg
@@ -997,9 +1002,12 @@ class ExportCube:
                 do_linesub: bool = True, linesub_nsigma: float = 0.5,
                 linesub_niter: int = 100000, linesub_n_fwhm: float = 2.0,
                 validate_linesub: bool = True,
-                linesub_overwrite: Optional[bool] = None,
-                detection_bin_kms: float = 30.0) -> None:
-        """End-to-end pipeline: uvcontsub → tclean → flag channels → moment-8 → spectra → linesub."""
+                linesub_overwrite: Optional[bool] = None) -> None:
+        """End-to-end pipeline: uvcontsub → tclean → line search → linesub.
+
+        Candidates above ``detection_sigma`` are subtracted, unless they sit
+        on a bright continuum source.
+        """
         out      = self.output_dir / "analysis"
         diag_dir = out / "diagnostics"
         out.mkdir(parents=True, exist_ok=True)
@@ -1032,52 +1040,22 @@ class ExportCube:
                                         outfile=str(diag_dir / "sample_spectrum_center.png"),
                                         title="Sample spectrum (SNR) — center pixel")
 
-        chan_width_kms = ExportCube._channel_width_kms(freq_axis)
-        if not detection_bin_kms or chan_width_kms <= 0 or chan_width_kms >= detection_bin_kms:
-            n_bin = 1
-            if detection_bin_kms and chan_width_kms >= detection_bin_kms:
-                print(f"{run_tag} Native channel width {chan_width_kms:.2f} km/s already "
-                      f">= {detection_bin_kms} km/s target; skipping detection binning.")
-        else:
-            n_bin = max(1, round(detection_bin_kms / chan_width_kms))
-        if n_bin > 1:
-            masked = data.copy()
-            if bad:
-                masked[bad] = np.nan
-            binned_cube = ExportCube.bin_spectrally(masked, n_bin)
-            binned_stds = ExportCube.std_per_channel(binned_cube)
-            print(f"{run_tag} Detection cube: {chan_width_kms:.2f} km/s native channels "
-                  f"binned x{n_bin} -> ~{chan_width_kms * n_bin:.1f} km/s for moment-8/detection.")
-            m8 = ExportCube.make_moment8_map(binned_cube, binned_stds)
-        else:
-            m8 = ExportCube.make_moment8_map(data, stds)
-        fits_stem = os.path.basename(fits_path)
-        m8_name   = fits_stem.replace("_contsub_cube.cube.fits", "_contsub_moment8.fits")
-        if m8_name == fits_stem:
-            m8_name = fits_stem.replace(".cube.fits", "_moment8.fits")
-        if m8_name == fits_stem:
-            m8_name = os.path.splitext(fits_stem)[0] + "_moment8.fits"
-        ExportCube.save_moment8_fits(m8, header, str(self.output_dir / "fits" / m8_name))
-
-        detections = ExportCube.extract_and_plot_profiles(
-            data, m8, header, hdul,
-            output_dir=str(out / "spectra"),
-            sigma=detection_sigma,
-            line_freq_hz=line_freq_hz,
-            bad_channels=bad,
-            continuum_map=cont_map,
-            continuum_std=cont_std,
-            stds=stds,
-            target=self.target,
-        )
+        from . import line_search
+        cube, cands = line_search.run(
+            fits_path, str(out / "line_search"), sigma=detection_sigma,
+            title=self.target or "")
+        bmaj, bmin, bpa = ExportCube._get_beam_deg(header, hdul)
+        axes = dict(a_arcsec=bmaj * 3600 * ELLIPSE,
+                    b_arcsec=bmin * 3600 * ELLIPSE, pa_deg=bpa)
+        detections = [{**d, **axes} for d in line_search.lines(
+            cube, cands, cont_map)]
+        print(f"{run_tag} {len(detections)} line(s) above "
+              f"{detection_sigma} sigma.")
 
         # Clean the line model inside detection masks and subtract it from the
         # non-continuum-subtracted visibilities (-> *_linesubtracted.ms).
         if do_linesub and detections:
-            try:
-                from .linesub import LineSubtractor       # package layout
-            except ImportError:
-                from linesub import LineSubtractor         # flat layout (data_prep)
+            from .linesub import LineSubtractor
             line_vis = contsub_paths if contsub_paths else self.concatvis
             if not contsub_paths:
                 print("[ExportCube] Warning: no contsub MS; cleaning line model from "
@@ -1117,7 +1095,7 @@ class ExportCube:
         - line-removed: line-subtracted data, continuum-subtracted again and
           re-imaged; should be ~flat noise in the line window.
         """
-        if not linesub_ms_list or not model_cube_fits or not os.path.exists(model_cube_fits):
+        if not linesub_ms_list or not model_cube_fits:
             print("[ExportCube] Line-sub validation skipped (missing inputs).")
             return
 
@@ -1137,7 +1115,12 @@ class ExportCube:
         val_fits = self.make_cube(imagename=(imagename or "cube") + "_linesubval",
                                   vis_list=val_contsub, overwrite=overwrite)
         val_cube, val_hdr, val_hdul = ExportCube.load_fits_cube(val_fits)
-        mdl_cube, mdl_hdr, mdl_hdul = ExportCube.load_fits_cube(model_cube_fits)
+        models = []
+        for path in model_cube_fits:
+            mdl, hdr, mdl_hdul = ExportCube.load_fits_cube(path)
+            # Frequencies of the MS, up to a channel from those of the cube
+            models.append((mdl, hdr, mdl_hdul, ExportCube._get_freq_axis(
+                hdr, mdl.shape[0]) / 1e9))
 
         freq_ghz   = ExportCube._get_freq_axis(header, dirty_cube.shape[0]) / 1e9
         cdelt2_deg = abs(header.get("CDELT2", 1))
@@ -1150,7 +1133,6 @@ class ExportCube:
             cen   = float(d["center_GHz_f"]); fwhm = float(d["fwhm_kms_f"])
 
             dirty = ExportCube._ellipse_spectrum(dirty_cube, header,  hdul,     px, py, a_pix, b_pix, pa, False) * 1e3
-            model = ExportCube._ellipse_spectrum(mdl_cube,   mdl_hdr, mdl_hdul, px, py, a_pix, b_pix, pa, True)  * 1e3
             resid = ExportCube._ellipse_spectrum(val_cube,   val_hdr, val_hdul, px, py, a_pix, b_pix, pa, False) * 1e3
 
             fwhm_ghz = fwhm / C_KMS * cen
@@ -1160,8 +1142,13 @@ class ExportCube:
             fig, ax = plt.subplots(figsize=(6, 5))
             ax.plot(freq_ghz, dirty, color="steelblue", lw=1.0, drawstyle="steps-mid",
                     label="dirty (cont-sub)")
-            ax.plot(freq_ghz, model, color="darkorange", lw=1.6, drawstyle="steps-mid",
-                    label="clean model")
+            for mdl, hdr, mdl_hdul, mdl_ghz in models:
+                if not mdl_ghz.min() <= cen <= mdl_ghz.max():
+                    continue
+                model = ExportCube._ellipse_spectrum(
+                    mdl, hdr, mdl_hdul, px, py, a_pix, b_pix, pa, True) * 1e3
+                ax.plot(mdl_ghz, model, color="darkorange", lw=1.6,
+                        drawstyle="steps-mid", label="clean model")
             ax.plot(freq_ghz, resid, color="green", lw=1.0, drawstyle="steps-mid",
                     label="line-removed (re-cont-sub)")
             ax.axhline(0, color="gray", lw=0.6, ls="--")

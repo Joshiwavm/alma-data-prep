@@ -9,8 +9,11 @@ CASA tasks ``ft`` and ``uvsub``. The output is written to
 Workflow
 --------
 1. Build a CRTF mask: one spectral-ranged ellipse per detection (combined).
-2. ``tclean`` (specmode='cube', usemask='user', niter large, nsigma=1) on the
-   continuum-subtracted MS -> a pure-line clean model.
+2. ``tclean`` (usemask='user', niter large, nsigma=1) on the
+   continuum-subtracted MS -> a pure-line clean model. One cube per spw that
+   holds a line, with specmode='cubedata': its channels are those of the MS,
+   same width, start and frame. ``ft`` does not convert frames, so a model on
+   an LSRK grid would be subtracted from the wrong channels.
 3. For each non-contsub target MS: copy -> ``_linesubtracted.ms``, ``ft`` the
    model into MODEL_DATA, then ``uvsub`` (CORRECTED = CORRECTED - MODEL).
 
@@ -26,7 +29,9 @@ import os
 import shutil
 import subprocess
 
+import numpy as np
 from casatasks import tclean, exportfits, ft, uvsub, clearcal, split
+from casatools import image, table
 
 C_KMS = 2.99792458e5
 
@@ -76,7 +81,7 @@ class LineSubtractor:
                  weighting: str = "natural", gridder: str = "standard",
                  pblimit: float = 0.0, restfreq: str = "", width_kms: str = "",
                  nsigma: float = 1.0, niter: int = 100000, n_fwhm: float = 2.0,
-                 overwrite: bool = False):
+                 overwrite: bool = False, suffix: str = "_linesubtracted"):
         self.output_dir = Path(output_dir)
         self.imsize     = imsize
         self.cell       = cell
@@ -89,48 +94,107 @@ class LineSubtractor:
         self.niter      = niter
         self.n_fwhm     = n_fwhm
         self.overwrite  = overwrite
-        self.model_image_fits = None   # restored clean image (Jy/beam)
-        self.model_cube_fits  = None   # clean components cube (Jy/pixel)
+        self.suffix     = suffix
+        self.model_cube_fits = []   # clean components (Jy/pixel), per spw
+
+    def _line_spws(self, ms, detections):
+        """{spw id: channel frequencies [Hz]} of the spws that hold a line."""
+        tb = table()
+        tb.open(f"{ms}/SPECTRAL_WINDOW")
+        freqs = [tb.getcell("CHAN_FREQ", i) for i in range(tb.nrows())]
+        tb.close()
+        return {i: f for i, f in enumerate(freqs) if any(
+            f.min() < d["center_GHz_f"] * 1e9 < f.max() for d in detections)}
+
+    @staticmethod
+    def _check_grid(model, freqs):
+        """Raise unless the model channels are the MS channels."""
+        ia = image()
+        ia.open(model)
+        cs = ia.coordsys()
+        axis = cs.findcoordinate("spectral")["pixel"][0]
+        nchan = ia.shape()[axis]
+        pixel = list(cs.referencepixel()["numeric"])
+        grid = []
+        for c in (0, nchan - 1):
+            pixel[axis] = c
+            grid.append(cs.toworld(pixel)["numeric"][axis])
+        cs.done()
+        ia.close()
+        offset = np.abs(np.array(grid) - freqs[[0, -1]]).max()
+        width = abs(freqs[1] - freqs[0])
+        if nchan != len(freqs) or offset > 0.01 * width:
+            raise RuntimeError(f"{model}: {nchan} channels, {grid} Hz; MS "
+                               f"has {len(freqs)}, {freqs[[0, -1]]} Hz")
+        print(f"[LineSubtractor] {model}: {nchan} channels of "
+              f"{width / 1e6:.4f} MHz, the same as the MS.")
+
+    @staticmethod
+    def _check_model_column(ms, model, nrow=200):
+        """Raise unless MODEL_DATA holds this model and nothing else.
+
+        ``ft`` only logs its errors and then leaves the column as it was:
+        1 Jy after ``clearcal``, or the model of the previous spw.
+        """
+        ia = image()
+        ia.open(model)
+        comps = np.squeeze(ia.getchunk())
+        ia.close()
+        limit = np.abs(comps).sum(axis=(0, 1))
+        line_spw = int(model.rsplit("_spw", 1)[1].split(".")[0])
+        tb = table()
+        tb.open(ms)
+        for spw in np.unique(tb.getcol("DATA_DESC_ID")):
+            rows = tb.query(f"DATA_DESC_ID=={spw}")
+            peak = np.abs(rows.getcol("MODEL_DATA", 0, nrow)).max(axis=(0, 2))
+            rows.close()
+            top = limit if spw == line_spw else 0 * peak
+            if (peak > top * 1.01 + 1e-7).any() or (
+                    spw == line_spw and peak.max() < 0.01 * limit.max()):
+                tb.close()
+                raise RuntimeError(f"ft of {model} failed: spw {spw} of {ms}"
+                                   f" has up to {peak.max():.3g} Jy")
+        tb.close()
 
     def _clean_line_model(self, line_vis: List[str],
                           detections: Sequence[Dict[str, Any]],
-                          imagename_full: str) -> str:
-        """tclean the line emission inside the CRTF mask; return the .model path."""
+                          imagename_full: str) -> List[str]:
+        """tclean the lines, one cube per spw; return the .model paths."""
         mask = build_line_mask_crtf(detections, imagename_full + ".lines.crtf", self.n_fwhm)
+        models = []
+        for spw, freqs in self._line_spws(line_vis[0], detections).items():
+            name = f"{imagename_full}_spw{spw}"
+            # A stale .mask makes tclean fail when a user mask is supplied.
+            self._remove_images(name)
+            tclean(
+                vis=line_vis if len(line_vis) > 1 else line_vis[0],
+                imagename=name,
+                spw=str(spw),
+                specmode="cubedata",
+                imsize=self.imsize,
+                cell=self.cell,
+                weighting=self.weighting,
+                gridder=self.gridder,
+                pblimit=self.pblimit,
+                niter=self.niter,
+                nsigma=self.nsigma,
+                usemask="user",
+                mask=mask,
+                datacolumn="data",
+                parallel=False,
+            )
+            for kind in ("image", "model"):
+                exportfits(f"{name}.{kind}", f"{name}.{kind}.fits",
+                           overwrite=True)
+            self._check_grid(f"{name}.model", freqs)
+            models.append(f"{name}.model")
+        self.model_cube_fits = [f"{m}.fits" for m in models]
+        return models
 
-        # Always clear leftover tclean products before re-cleaning. These are
-        # throwaway scratch images (deleted at the end of run()); a stale .mask
-        # in particular makes tclean fail when a user mask=CRTF is also supplied.
-        # An interrupted previous run can leave them behind regardless of overwrite.
+    def _remove_images(self, name):
         for suffix in self._IMG_SUFFIXES:
-            p = f"{imagename_full}{suffix}"
-            if os.path.exists(p):
-                _safe_rmtree(p)
-
-        tclean(
-            vis=line_vis if len(line_vis) > 1 else line_vis[0],
-            imagename=imagename_full,
-            specmode="cube",
-            imsize=self.imsize,
-            cell=self.cell,
-            weighting=self.weighting,
-            gridder=self.gridder,
-            restfreq=self.restfreq or "",
-            width=self.width_kms or "",
-            pblimit=self.pblimit,
-            niter=self.niter,
-            nsigma=self.nsigma,
-            usemask="user",
-            mask=mask,
-            datacolumn="data",
-            parallel=False,
-        )
-        exportfits(f"{imagename_full}.image", f"{imagename_full}.image.fits", overwrite=True)
-        exportfits(f"{imagename_full}.model", f"{imagename_full}.model.fits", overwrite=True)
-        # Remember FITS products (clean components cube used by the validation plot)
-        self.model_image_fits = f"{imagename_full}.image.fits"
-        self.model_cube_fits  = f"{imagename_full}.model.fits"
-        return f"{imagename_full}.model"
+            if os.path.exists(name + suffix):
+                _safe_rmtree(name + suffix)
 
     def run(self, line_vis, target_vis, detections, imagename: Optional[str] = None) -> List[str]:
         """Clean the line model from ``line_vis`` and subtract it from each ``target_vis``.
@@ -158,11 +222,11 @@ class LineSubtractor:
         imagename = imagename or "line_clean"
         imagename_full = str(fits_dir / f"{imagename}_lineclean")
 
-        model = self._clean_line_model(line_vis, detections, imagename_full)
+        models = self._clean_line_model(line_vis, detections, imagename_full)
 
         outputs = []
         for ms in target_vis:
-            out = ms.replace(".ms", "_linesubtracted.ms")
+            out = ms.replace(".ms", f"{self.suffix}.ms")
             if os.path.exists(out):
                 if self.overwrite:
                     print(f"[LineSubtractor]   Removing existing {out}")
@@ -177,19 +241,20 @@ class LineSubtractor:
                 _safe_rmtree(tmp)
             shutil.copytree(ms, tmp)
             clearcal(vis=tmp, addmodel=True)   # create CORRECTED (=DATA) and MODEL columns
-            ft(vis=tmp, model=model, usescratch=True)
-            uvsub(vis=tmp)                     # CORRECTED = CORRECTED - MODEL (line removed)
+            # uvsub accumulates in CORRECTED; ft(incremental=True) would add
+            # the earlier models twice.
+            for model in models:
+                ft(vis=tmp, model=model, usescratch=True)
+                self._check_model_column(tmp, model)
+                uvsub(vis=tmp)
             # Materialize line-removed CORRECTED into DATA so downstream Export/
             # ExportCube (which read the DATA column) use the subtracted visibilities.
             split(vis=tmp, outputvis=out, datacolumn="corrected")
             _safe_rmtree(tmp)
             outputs.append(out)
 
-        # Cleanup the clean-model CASA images (FITS copies are kept)
-        for suffix in self._IMG_SUFFIXES:
-            p = f"{imagename_full}{suffix}"
-            if os.path.exists(p):
-                _safe_rmtree(p)
+        for model in models:   # the FITS copies are kept
+            self._remove_images(model[:-len(".model")])
 
         print(f"[LineSubtractor] Done; wrote {len(outputs)} line-subtracted MS.")
         return outputs

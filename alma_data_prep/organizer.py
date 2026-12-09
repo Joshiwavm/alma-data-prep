@@ -603,11 +603,10 @@ class ProjectDataOrganizer:
         imagename: str = None,
         combine_arrays: bool = False,
         bad_channel_sigma: float = 1.5,
-        detection_sigma: float = 5.5,
+        detection_sigma: float = 6.0,
         do_linesub: bool = True,
         validate_linesub: bool = True,
         linesub_overwrite: bool = None,
-        detection_bin_kms: float = 30.0,
     ) -> None:
 
         """Run the spectral cube pipeline for every group (or jointly per target if combine_arrays=True)."""
@@ -632,8 +631,7 @@ class ProjectDataOrganizer:
 
         run_kw = dict(line_freq_hz=line_freq_hz, do_linesub=do_linesub,
                       validate_linesub=validate_linesub,
-                      linesub_overwrite=linesub_overwrite,
-                      detection_bin_kms=detection_bin_kms)
+                      linesub_overwrite=linesub_overwrite)
 
         if combine_arrays:
             # Combine arrays (com07m+com12m) within the SAME target AND band only —
