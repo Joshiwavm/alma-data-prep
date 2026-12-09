@@ -31,6 +31,7 @@ WIDTHS_KMS = (70.0, 250.0, 500.0)  # narrowest = FWHM_KMS_MIN of export_cube
 SIGMA = 6.0
 PB_MIN = 0.2
 EDGE_KMS = 500.0
+FWHM_MAX_KMS = 3000.0  # broader is continuum left over, not a line
 CONT_MAX = 20  # a brighter continuum source leaves residuals, in rms
 MAX_RMS = 1.5  # times the median channel rms
 DISH_M = 12.0
@@ -262,6 +263,8 @@ def run(cube_path, out_dir, widths=WIDTHS_KMS, sigma=SIGMA, title=""):
     cands, maps, false = search(cube, widths, sigma)
     for c in cands:
         c["fit"] = fit_line(cube, c)
+    cands = [c for c in cands
+             if not c["fit"] or c["fit"]["fwhm"] < FWHM_MAX_KMS]
     rows = write_csv(os.path.join(out_dir, "candidates.csv"), cube, cands,
                      widths)
     hdr = cube.wcs.to_header()
